@@ -1,0 +1,464 @@
+// Root build.gradle - Module-Level Coverage with Dependency-Aware Attribution
+import java.util.concurrent.*
+
+plugins {
+    id 'java'
+    id 'jacoco'
+}
+
+repositories {
+    mavenCentral()
+}
+
+subprojects {
+    apply plugin: 'java'
+    apply plugin: 'jacoco'
+
+    repositories {
+        mavenCentral()
+    }
+
+    tasks.withType(JavaCompile) {
+        options.encoding = 'UTF-8'
+    }
+
+    dependencies {
+        testImplementation 'junit:junit:4.13.2'
+        testImplementation 'org.mockito:mockito-core:4.11.0'
+        testImplementation project(':coverage-util')
+        testRuntimeOnly "org.jacoco:org.jacoco.agent:0.8.11:runtime"
+        testRuntimeOnly 'org.junit.platform:junit-platform-console-standalone:1.10.0'
+    }
+
+    test {
+        useJUnit()
+        finalizedBy jacocoTestReport
+    }
+
+    jacocoTestReport {
+        dependsOn test
+        reports {
+            xml.required = true
+            html.required = true
+        }
+    }
+
+    ext {
+        moduleCoverageDir = "${buildDir}/module-coverage"
+    }
+}
+
+// Phase 1: Compile all tests
+task compileAllTests {
+    group = 'coverage'
+    description = 'Compile all test classes in all modules'
+    dependsOn subprojects.collect { it.tasks.testClasses }
+}
+
+// Phase 2: Run module-grouped coverage (1 .exec per module)
+task runModuleCoverage {
+    group = 'coverage'
+    description = 'Run coverage grouped by source module (not per-test)'
+    dependsOn compileAllTests
+
+    doLast {
+        def modulesToProcess = getModulesToProcess()
+        println "Running module-level coverage for ${modulesToProcess.size()} modules..."
+
+        // Pre-resolve dependencies to avoid issues
+        modulesToProcess.each { subproject ->
+            try {
+                subproject.sourceSets.test?.runtimeClasspath?.files
+                subproject.sourceSets.main?.output?.classesDirs?.files
+                if (subproject.sourceSets.findByName('testFixtures')) {
+                    subproject.sourceSets.testFixtures.output?.classesDirs?.files
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        def executor = Executors.newFixedThreadPool(Runtime.runtime.availableProcessors())
+        def futures = []
+
+        modulesToProcess.each { subproject ->
+            futures << executor.submit({
+                runModuleCoverageForModule(subproject)
+            } as Callable)
+        }
+
+        def results = futures.collect { it.get() }
+        executor.shutdown()
+
+        def successful = results.count { it }
+        println "\nModule coverage completed: ${successful}/${modulesToProcess.size()} modules processed"
+    }
+}
+
+// Phase 3: Analyze module-level coverage with dependency-aware attribution
+task analyzeModuleCoverage {
+    group = 'coverage'
+    description = 'Analyze module-level coverage with dependency-aware cross-module attribution'
+
+    doFirst {
+        // Build dependency graph
+        def dependencyGraph = buildDependencyGraph()
+        project.ext.dependencyGraph = dependencyGraph
+
+        println "\n=== Dependency Graph ==="
+        dependencyGraph.each { module, consumers ->
+            if (!consumers.isEmpty()) {
+                println "  ${module} ← used by: ${consumers.join(', ')}"
+            }
+        }
+        println "========================\n"
+
+        def modulesToProcess = getModulesToProcess()
+
+        // Pre-resolve configurations
+        modulesToProcess.each { subproject ->
+            try {
+                project(':coverage-util').sourceSets.main.runtimeClasspath.files
+                subproject.sourceSets.test.runtimeClasspath.files
+                subproject.sourceSets.main.output.files
+            } catch (Exception e) {
+                println "WARNING: ${e.message}"
+            }
+        }
+
+        // Pre-compute classpaths
+        println "Pre-computing classpaths..."
+        def precomputedClasspaths = [:]
+        modulesToProcess.each { subproject ->
+            precomputedClasspaths[subproject.name] = buildAnalysisClasspath(subproject)
+        }
+        project.ext.precomputedClasspaths = precomputedClasspaths
+    }
+
+    doLast {
+        def modulesToProcess = getModulesToProcess()
+        def dependencyGraph = project.ext.dependencyGraph
+
+        println "Analyzing module-level coverage for ${modulesToProcess.size()} modules..."
+
+        def executor = Executors.newFixedThreadPool(Runtime.runtime.availableProcessors())
+        def futures = []
+
+        modulesToProcess.each { subproject ->
+            futures << executor.submit({
+                analyzeModuleWithDependencies(subproject, dependencyGraph)
+            } as Callable)
+        }
+
+        futures.collect { it.get() }
+        executor.shutdown()
+
+        println "\nModule coverage analysis completed!"
+    }
+}
+
+// Complete workflow
+task fullModuleCoverageWorkflow {
+    group = 'coverage'
+    description = 'Complete module-level coverage workflow with dependency-aware attribution'
+    dependsOn runModuleCoverage, analyzeModuleCoverage
+
+    doLast {
+        println """
+
+   MODULE-LEVEL COVERAGE ANALYSIS COMPLETE!              
+
+
+Reports generated in each module's build/module-coverage/:
+  • module-coverage-summary.txt       - Coverage breakdown
+  • module-coverage-summary.html      - HTML summary
+  • cross-module-attribution.txt      - Detailed attribution
+  • detailed-coverage-breakdown.txt   - Complete breakdown
+
+
+        """.stripIndent()
+    }
+}
+
+// ==================== HELPER METHODS ====================
+
+// Build dependency graph: module -> list of modules that depend on it
+def buildDependencyGraph() {
+    def dependencyGraph = [:].withDefault { [] }
+
+    subprojects.each { subproject ->
+        // Check all relevant configurations
+        def configNames = ['implementation', 'api', 'compileOnly', 'testImplementation', 'runtimeOnly']
+
+        configNames.each { configName ->
+            try {
+                def config = subproject.configurations.findByName(configName)
+                if (config) {
+                    config.dependencies.each { dep ->
+                        if (dep instanceof ProjectDependency) {
+                            def dependencyName = dep.dependencyProject.name
+                            // dependencyName is depended upon by subproject
+                            if (!dependencyGraph[dependencyName].contains(subproject.name)) {
+                                dependencyGraph[dependencyName] << subproject.name
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // Configuration might not be resolvable yet
+            }
+        }
+    }
+
+    return dependencyGraph
+}
+
+// Get relevant modules for analysis (module itself + its consumers)
+def getRelevantModulesForAnalysis(String targetModule, Map dependencyGraph) {
+    def relevantModules = [targetModule] as Set
+
+    // Add modules that depend on target (consumers)
+    if (dependencyGraph.containsKey(targetModule)) {
+        relevantModules.addAll(dependencyGraph[targetModule])
+    }
+
+    // Optionally add modules that target depends on (dependencies)
+    def targetProject = subprojects.find { it.name == targetModule }
+    if (targetProject) {
+        def configNames = ['implementation', 'api', 'compileOnly']
+        configNames.each { configName ->
+            try {
+                def config = targetProject.configurations.findByName(configName)
+                if (config) {
+                    config.dependencies.each { dep ->
+                        if (dep instanceof ProjectDependency) {
+                            relevantModules << dep.dependencyProject.name
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    return relevantModules
+}
+
+// Run all tests from a module together
+def runModuleCoverageForModule(subproject) {
+    def coverageDir = file("${subproject.projectDir}/build/module-coverage")
+    coverageDir.mkdirs()
+
+    def execFile = file("${coverageDir}/${subproject.name}-tests.exec")
+
+    println "Running all tests for module: ${subproject.name}"
+
+    try {
+        def jacocoAgent = subproject.configurations.testRuntimeClasspath.find {
+            it.name.contains('jacoco')
+        }
+
+        if (!jacocoAgent) {
+            println "  WARNING: No JaCoCo agent found for ${subproject.name}"
+            return false
+        }
+
+        // Build classpath
+        def classpath = buildTestClasspath(subproject)
+
+        // Discover all test classes
+        def testClasses = findAllTestClasses(subproject)
+
+        if (testClasses.isEmpty()) {
+            println "  No tests found in ${subproject.name}"
+            return false
+        }
+
+        println "  Found ${testClasses.size()} test classes"
+
+        // Run all tests together with JaCoCo agent
+        def result = exec {
+            workingDir subproject.projectDir
+            commandLine 'java',
+                    "-javaagent:${jacocoAgent}=destfile=${execFile},append=false",
+                    '-cp', classpath,
+                    'org.junit.platform.console.ConsoleLauncher',
+                    '--scan-classpath',
+                    '--include-classname', '.*Test.*'
+
+            standardOutput = new ByteArrayOutputStream()
+            errorOutput = new ByteArrayOutputStream()
+            ignoreExitValue = true
+        }
+
+        if (execFile.exists() && execFile.length() > 0) {
+            println "  ✓ Generated: ${execFile.name} (${execFile.length()} bytes)"
+            return true
+        } else {
+            println "  WARNING: No coverage data generated"
+            return false
+        }
+
+    } catch (Exception e) {
+        println "  ERROR: ${e.message}"
+        return false
+    }
+}
+
+// Analyze module coverage with dependency awareness
+def analyzeModuleWithDependencies(subproject, dependencyGraph) {
+    def coverageDir = "${subproject.projectDir}/build/module-coverage"
+
+    println "Analyzing ${subproject.name}..."
+
+    // Get relevant modules (self + consumers + dependencies)
+    def relevantModules = getRelevantModulesForAnalysis(subproject.name, dependencyGraph)
+
+    println "  → Relevant modules (${relevantModules.size()}): ${relevantModules.join(', ')}"
+    println "  → Skipped ${subprojects.size() - relevantModules.size()} unrelated modules"
+
+    try {
+        javaexec {
+            mainClass = 'com.example.coverage.ModuleCoverageAnalyzer'
+            classpath = project.ext.precomputedClasspaths[subproject.name]
+            args = [
+                    subproject.projectDir.absolutePath,
+                    subproject.name,
+                    relevantModules.join(','),  // Pass relevant modules
+                    rootProject.projectDir.absolutePath  // Pass root dir for finding other modules
+            ]
+            systemProperty 'file.encoding', 'UTF-8'
+        }
+
+        println "  ✓ Analysis completed for ${subproject.name}"
+        return true
+
+    } catch (Exception e) {
+        println "  ✗ ERROR: Analysis failed - ${e.message}"
+        e.printStackTrace()
+        return false
+    }
+}
+
+// Find all test classes in a module
+def findAllTestClasses(subproject) {
+    def testClasses = []
+    def classDirs = []
+
+    if (subproject.sourceSets.test?.output?.classesDirs) {
+        classDirs.addAll(subproject.sourceSets.test.output.classesDirs.files)
+    }
+    if (subproject.sourceSets.findByName('testFixtures')?.output?.classesDirs) {
+        classDirs.addAll(subproject.sourceSets.testFixtures.output.classesDirs.files)
+    }
+
+    classDirs.each { dir ->
+        if (dir.exists()) {
+            dir.eachFileRecurse { file ->
+                if (file.name.endsWith('Test.class') || file.name.endsWith('Tests.class')) {
+                    def className = file.path
+                            .substring(dir.path.length() + 1)
+                            .replace(File.separator, '.')
+                            .replace('.class', '')
+                    testClasses.add(className)
+                }
+            }
+        }
+    }
+
+    return testClasses
+}
+
+// Build test classpath including all dependencies
+def buildTestClasspath(subproject) {
+    def cpFiles = [] as LinkedHashSet<File>
+
+    cpFiles.addAll(subproject.sourceSets.test.runtimeClasspath.files)
+    cpFiles.addAll(subproject.sourceSets.main.output.files)
+    if (subproject.sourceSets.findByName('testFixtures')) {
+        cpFiles.addAll(subproject.sourceSets.testFixtures.output.files)
+    }
+
+    // Add compiled directories (java + kotlin + fixtures)
+    [
+            "${subproject.buildDir}/classes/java/test",
+            "${subproject.buildDir}/classes/kotlin/test",
+            "${subproject.buildDir}/classes/java/main",
+            "${subproject.buildDir}/classes/kotlin/main",
+            "${subproject.buildDir}/classes/java/testFixtures",
+            "${subproject.buildDir}/classes/kotlin/testFixtures"
+    ].each { path ->
+        def dir = file(path)
+        if (dir.exists()) cpFiles.add(dir)
+    }
+
+    // Add other modules
+    subprojects.each { otherProject ->
+        if (otherProject != subproject) {
+            cpFiles.addAll(otherProject.sourceSets.main.output.files)
+            if (otherProject.sourceSets.findByName('testFixtures')) {
+                cpFiles.addAll(otherProject.sourceSets.testFixtures.output.files)
+            }
+        }
+    }
+
+    return cpFiles*.absolutePath.join(File.pathSeparator)
+}
+
+// Build analysis classpath
+def buildAnalysisClasspath(subproject) {
+    def classpath = files()
+
+    classpath += project(':coverage-util').sourceSets.main.runtimeClasspath
+    classpath += subproject.sourceSets.test.runtimeClasspath
+    classpath += subproject.sourceSets.main.output
+    if (subproject.sourceSets.findByName('testFixtures')) {
+        classpath += subproject.sourceSets.testFixtures.output
+    }
+
+    // Add all other modules for cross-module analysis
+    subprojects.each { otherProject ->
+        if (otherProject != subproject) {
+            classpath += otherProject.sourceSets.main.output
+            if (otherProject.sourceSets.findByName('testFixtures')) {
+                classpath += otherProject.sourceSets.testFixtures.output
+            }
+            if (otherProject.sourceSets.main.allJava.srcDirs.any { it.exists() }) {
+                classpath += files(otherProject.sourceSets.main.allJava.srcDirs)
+            }
+            if (otherProject.sourceSets.findByName('testFixtures')?.allJava?.srcDirs?.any { it.exists() }) {
+                classpath += files(otherProject.sourceSets.testFixtures.allJava.srcDirs)
+            }
+        }
+    }
+
+    return files(classpath)
+}
+
+// Get modules to process (single or all)
+def getModulesToProcess() {
+    def targetModule = project.hasProperty("module") ? project.property("module") : null
+    def modulesToProcess = targetModule ?
+            subprojects.findAll { it.name == targetModule } : subprojects
+
+    if (targetModule && modulesToProcess.isEmpty()) {
+        throw new GradleException("Module '$targetModule' not found!")
+    }
+
+    return modulesToProcess
+}
+task jacocoRootReport(type: JacocoReport) {
+    dependsOn subprojects.test
+
+    additionalSourceDirs.from = files(subprojects.sourceSets.main.allSource.srcDirs)
+    sourceDirectories.from = files(subprojects.sourceSets.main.allSource.srcDirs)
+    classDirectories.from = files(subprojects.sourceSets.main.output)
+
+    executionData.from = files(subprojects.jacocoTestReport.executionData)
+
+    reports {
+        html.required = true
+        xml.required = true
+        csv.required = false
+        html.outputLocation = layout.buildDirectory.dir("jacocoHtml")
+    }
+}
+

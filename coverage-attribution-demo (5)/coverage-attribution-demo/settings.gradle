@@ -1,0 +1,38 @@
+pluginManagement {
+    plugins {
+        id 'org.jetbrains.kotlin.jvm' version '2.0.20'
+    }
+}
+plugins {
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '0.8.0'
+}
+rootProject.name = 'coverage-attribution-demo'
+
+// Include all 6 modules plus the coverage utility
+include 'coverage-util'
+include 'shared-core'
+include 'shared-utils'
+include 'data-layer'
+include 'business-logic'
+include 'web-api'
+include 'batch-processor'
+
+// Configure project directories if they differ from default
+// project(':coverage-util').projectDir = file('coverage-util')
+// project(':shared-core').projectDir = file('shared-core')
+// etc.
+
+// Enable configuration cache for better performance
+gradle.beforeProject { project ->
+    project.ext.coverageEnabled = true
+    project.ext.isRootProject = project == rootProject
+}
+
+println """
+📦 Multi-Module Coverage Attribution Demo
+========================================
+Root: ${rootProject.name}
+Modules: coverage-util, shared-core, shared-utils, data-layer, business-logic, web-api, batch-processor
+Coverage Util: coverage-util (shared library)
+========================================
+"""

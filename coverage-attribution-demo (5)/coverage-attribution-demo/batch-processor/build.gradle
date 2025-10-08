@@ -1,0 +1,21 @@
+plugins {
+    id 'org.jetbrains.kotlin.jvm'
+    id 'java-test-fixtures'
+}
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    implementation project(':shared-core')
+    implementation project(':shared-utils')
+    implementation project(':data-layer')
+    implementation (testFixtures(project(':business-logic')))
+    implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk8"
+
+
+}
+
+repositories {
+    mavenCentral()
+}
+kotlin {
+    jvmToolchain(17)
+}

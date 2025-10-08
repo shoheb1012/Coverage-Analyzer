@@ -1,0 +1,78 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // Core JaCoCo dependencies for coverage analysis
+    api 'org.jacoco:org.jacoco.core:0.8.11'
+    api 'org.jacoco:org.jacoco.report:0.8.11'
+    api 'org.jacoco:org.jacoco.agent:0.8.11:runtime'
+
+    // JUnit for test discovery
+    api 'junit:junit:4.13.2'
+    api 'org.junit.platform:junit-platform-engine:1.10.0'
+    api 'org.junit.platform:junit-platform-launcher:1.10.0'
+    api 'org.junit.platform:junit-platform-console:1.10.0'
+
+    // For compatibility with JUnit 5
+    api 'org.junit.jupiter:junit-jupiter-api:5.10.0'
+
+    // Optional: For enhanced file operations
+    implementation 'commons-io:commons-io:2.11.0'
+}
+
+// Configure the JAR to be a proper library
+jar {
+    manifest {
+        attributes(
+                'Implementation-Title': 'Coverage Analysis Utilities',
+                'Implementation-Version': project.version ?: '1.0.0',
+                'Automatic-Module-Name': 'coverage.analysis.util'
+        )
+    }
+}
+
+// Create sources JAR for better IDE support
+task sourcesJar(type: Jar) {
+    archiveClassifier = 'sources'
+    from sourceSets.main.allSource
+}
+
+// Create javadoc JAR
+task javadocJar(type: Jar) {
+    archiveClassifier = 'javadoc'
+    from javadoc
+}
+
+artifacts {
+    archives sourcesJar
+    archives javadocJar
+}
+
+// Configure for publishing if needed
+publishing {
+    publications {
+        maven(MavenPublication) {
+            from components.java
+            artifact sourcesJar
+            artifact javadocJar
+        }
+    }
+}
+
+// Enable Java 8+ features if needed
+sourceCompatibility = JavaVersion.VERSION_17
+targetCompatibility = JavaVersion.VERSION_17
+
+// Configure test task (though this module may not have tests)
+test {
+    useJUnitPlatform()
+    testLogging {
+        events "passed", "skipped", "failed"
+    }
+}
